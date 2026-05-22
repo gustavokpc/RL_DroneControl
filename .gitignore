@@ -1,0 +1,9 @@
+rl_ckpt/
+wandb/
+*.pyc
+__pycache__/
+runs/
+.venv/
+.vscode/
+pretrained_models/
+*.mp4

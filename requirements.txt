@@ -1,0 +1,9 @@
+numpy
+opencv-python
+gymnasium
+gym
+torch
+ncps
+sb3_contrib
+tensorboard
+stable-baselines3[extra]
