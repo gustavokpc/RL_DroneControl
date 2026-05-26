@@ -23,7 +23,7 @@ void nn_reset(void);
 void nn_control(const float *obs, float *action);
 ```
 
-The generated code exports all tensors from `policy.pth`, but `nn_control` uses only the deterministic actor path.
+The generated code exports only the tensors used by deterministic actor inference.
 
 Each folder also has:
 

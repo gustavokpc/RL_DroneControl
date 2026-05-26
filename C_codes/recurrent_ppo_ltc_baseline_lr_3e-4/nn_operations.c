@@ -9,14 +9,6 @@ static float sigmoidf_local(float x) {
     return z / (1.0f + z);
 }
 
-static float softplusf_local(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
-}
-
-static float lecun_tanhf(float x) {
-    return 1.7159f * tanhf(0.666f * x);
-}
-
 static void clip_action(float *action) {
     for (int i = 0; i < NUM_CONTROLS; ++i) {
         if (action[i] < -1.0f) action[i] = -1.0f;
@@ -24,9 +16,9 @@ static void clip_action(float *action) {
     }
 }
 
-static void matvec(const float *x, float *y, const float *w, const float *b, int in_dim, int out_dim) {
+static void matvec(const float * restrict x, float * restrict y, const float * restrict w, const float * restrict b, int in_dim, int out_dim) {
     for (int o = 0; o < out_dim; ++o) {
-        float acc = b ? b[o] : 0.0f;
+        float acc = b[o];
         for (int i = 0; i < in_dim; ++i) {
             acc += w[o * in_dim + i] * x[i];
         }
@@ -60,7 +52,7 @@ static void ltc_step(const float *obs, float *ltc_output) {
         sensory_den[j] = 0.0f;
         for (int i = 0; i < OBS_SIZE; ++i) {
             int idx = i * HIDDEN_SIZE + j;
-            float act = softplusf_local(lstm_actor_rnn_cell_sensory_w[idx]) * sigmoidf_local((mapped[i] - lstm_actor_rnn_cell_sensory_mu[idx]) * lstm_actor_rnn_cell_sensory_sigma[idx]);
+            float act = lstm_actor_rnn_cell_sensory_w_softplus[idx] * sigmoidf_local((mapped[i] - lstm_actor_rnn_cell_sensory_mu[idx]) * lstm_actor_rnn_cell_sensory_sigma[idx]);
             act *= lstm_actor_rnn_cell_sensory_sparsity_mask[idx];
             sensory_num[j] += act * lstm_actor_rnn_cell_sensory_erev[idx];
             sensory_den[j] += act;
@@ -74,13 +66,13 @@ static void ltc_step(const float *obs, float *ltc_output) {
             float rec_den = sensory_den[j];
             for (int i = 0; i < HIDDEN_SIZE; ++i) {
                 int idx = i * HIDDEN_SIZE + j;
-                float act = softplusf_local(lstm_actor_rnn_cell_w[idx]) * sigmoidf_local((next_state[i] - lstm_actor_rnn_cell_mu[idx]) * lstm_actor_rnn_cell_sigma[idx]);
+                float act = lstm_actor_rnn_cell_w_softplus[idx] * sigmoidf_local((next_state[i] - lstm_actor_rnn_cell_mu[idx]) * lstm_actor_rnn_cell_sigma[idx]);
                 act *= lstm_actor_rnn_cell_sparsity_mask[idx];
                 rec_num += act * lstm_actor_rnn_cell_erev[idx];
                 rec_den += act;
             }
-            float gleak = softplusf_local(lstm_actor_rnn_cell_gleak[j]);
-            float cm_t = softplusf_local(lstm_actor_rnn_cell_cm[j]) / (RECURRENT_TIMESPAN / (float)LTC_UNFOLDS);
+            float gleak = lstm_actor_rnn_cell_gleak_softplus[j];
+            float cm_t = lstm_actor_rnn_cell_cm_softplus[j] / (RECURRENT_TIMESPAN / (float)LTC_UNFOLDS);
             float numerator = cm_t * next_state[j] + gleak * lstm_actor_rnn_cell_vleak[j] + rec_num;
             float denominator = cm_t + gleak + rec_den;
             updated[j] = numerator / (denominator + LTC_EPS);

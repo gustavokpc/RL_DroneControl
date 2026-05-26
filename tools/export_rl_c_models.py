@@ -102,6 +102,28 @@ def parameter_metadata(state_dict: dict[str, torch.Tensor]) -> list[tuple[str, s
     return items
 
 
+def inference_state_dict(state_dict: dict[str, torch.Tensor], kind: str) -> dict[str, torch.Tensor]:
+    ltc_softplus_keys = {
+        "lstm_actor.rnn_cell.sensory_w",
+        "lstm_actor.rnn_cell.w",
+        "lstm_actor.rnn_cell.gleak",
+        "lstm_actor.rnn_cell.cm",
+    }
+    prefixes = ("mlp_extractor.policy_net.", "action_net.")
+    if kind in {"cfc", "ltc"}:
+        prefixes += ("lstm_actor.",)
+
+    inference_state: dict[str, torch.Tensor] = {}
+    for key, tensor in state_dict.items():
+        if not key.startswith(prefixes):
+            continue
+        if kind == "ltc" and key in ltc_softplus_keys:
+            inference_state[f"{key}_softplus"] = torch.nn.functional.softplus(tensor)
+        else:
+            inference_state[key] = tensor
+    return inference_state
+
+
 def write_parameters_h(out_dir: Path, checkpoint: Path, kind: str, obs_size: int, action_size: int, state_dict):
     guard = c_name(f"{out_dir.name}_NN_PARAMETERS_H").upper()
     lines = [
@@ -119,7 +141,7 @@ def write_parameters_h(out_dir: Path, checkpoint: Path, kind: str, obs_size: int
     ]
     if kind in {"cfc", "ltc"}:
         lines.append("#define HIDDEN_SIZE 64")
-    lines += ["", "/* All tensors from policy.pth, flattened in PyTorch row-major order. */"]
+    lines += ["", "/* Constants used by deterministic actor inference, flattened in PyTorch row-major order. */"]
     for key, name, size, shape in parameter_metadata(state_dict):
         lines.append(f"/* {key}: {shape} */")
         lines.append(f"extern const float {name}[{size}];")
@@ -157,9 +179,11 @@ def write_operations_h(out_dir: Path):
     (out_dir / "nn_operations.h").write_text("\n".join(lines))
 
 
-def common_c_helpers() -> str:
-    return """#include "nn_operations.h"
+def common_c_helpers(*, use_sigmoid: bool, use_softplus: bool, use_lecun_tanh: bool) -> str:
+    lines = ['#include "nn_operations.h"', ""]
 
+    if use_sigmoid:
+        lines.append("""
 static float sigmoidf_local(float x) {
     if (x >= 0.0f) {
         float z = expf(-x);
@@ -168,15 +192,26 @@ static float sigmoidf_local(float x) {
     float z = expf(x);
     return z / (1.0f + z);
 }
+""".strip())
+        lines.append("")
 
+    if use_softplus:
+        lines.append("""
 static float softplusf_local(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
+""".strip())
+        lines.append("")
 
+    if use_lecun_tanh:
+        lines.append("""
 static float lecun_tanhf(float x) {
     return 1.7159f * tanhf(0.666f * x);
 }
+""".strip())
+        lines.append("")
 
+    lines.append("""
 static void clip_action(float *action) {
     for (int i = 0; i < NUM_CONTROLS; ++i) {
         if (action[i] < -1.0f) action[i] = -1.0f;
@@ -184,9 +219,9 @@ static void clip_action(float *action) {
     }
 }
 
-static void matvec(const float *x, float *y, const float *w, const float *b, int in_dim, int out_dim) {
+static void matvec(const float * restrict x, float * restrict y, const float * restrict w, const float * restrict b, int in_dim, int out_dim) {
     for (int o = 0; o < out_dim; ++o) {
-        float acc = b ? b[o] : 0.0f;
+        float acc = b[o];
         for (int i = 0; i < in_dim; ++i) {
             acc += w[o * in_dim + i] * x[i];
         }
@@ -197,8 +232,10 @@ static void matvec(const float *x, float *y, const float *w, const float *b, int
 static void tanh_inplace(float *x, int n) {
     for (int i = 0; i < n; ++i) x[i] = tanhf(x[i]);
 }
-
-"""
+""".strip())
+    lines.append("")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def key_name(key: str) -> str:
@@ -224,7 +261,7 @@ def write_mlp_operations(out_dir: Path, state_dict):
     action_in = int(state_dict["action_net.weight"].shape[1])
     largest = max([out_dim for _, _, _, out_dim in layers] + [action_in])
     lines = [
-        common_c_helpers(),
+        common_c_helpers(use_sigmoid=False, use_softplus=False, use_lecun_tanh=False),
         "void nn_reset(void) { }",
         "",
         "void nn_control(const float *obs, float *action) {",
@@ -252,7 +289,7 @@ def write_cfc_operations(out_dir: Path, state_dict, timespan: float):
     layers = actor_mlp_layers(state_dict)
     largest = max([64] + [out_dim for _, _, _, out_dim in layers])
     lines = [
-        common_c_helpers(),
+        common_c_helpers(use_sigmoid=True, use_softplus=False, use_lecun_tanh=True),
         f"#define RECURRENT_TIMESPAN {format_float(timespan)}",
         "",
         "static float nn_hidden[HIDDEN_SIZE];",
@@ -310,7 +347,7 @@ def write_ltc_operations(out_dir: Path, state_dict, timespan: float):
     layers = actor_mlp_layers(state_dict)
     largest = max([64] + [out_dim for _, _, _, out_dim in layers])
     lines = [
-        common_c_helpers(),
+        common_c_helpers(use_sigmoid=True, use_softplus=False, use_lecun_tanh=False),
         "#define LTC_UNFOLDS 6",
         "#define LTC_EPS 1.0e-8f",
         f"#define RECURRENT_TIMESPAN {format_float(timespan)}",
@@ -332,7 +369,7 @@ def write_ltc_operations(out_dir: Path, state_dict, timespan: float):
         "        sensory_den[j] = 0.0f;",
         "        for (int i = 0; i < OBS_SIZE; ++i) {",
         "            int idx = i * HIDDEN_SIZE + j;",
-        f"            float act = softplusf_local({key_name('lstm_actor.rnn_cell.sensory_w')}[idx]) * sigmoidf_local((mapped[i] - {key_name('lstm_actor.rnn_cell.sensory_mu')}[idx]) * {key_name('lstm_actor.rnn_cell.sensory_sigma')}[idx]);",
+        f"            float act = {key_name('lstm_actor.rnn_cell.sensory_w_softplus')}[idx] * sigmoidf_local((mapped[i] - {key_name('lstm_actor.rnn_cell.sensory_mu')}[idx]) * {key_name('lstm_actor.rnn_cell.sensory_sigma')}[idx]);",
         f"            act *= {key_name('lstm_actor.rnn_cell.sensory_sparsity_mask')}[idx];",
         f"            sensory_num[j] += act * {key_name('lstm_actor.rnn_cell.sensory_erev')}[idx];",
         "            sensory_den[j] += act;",
@@ -346,13 +383,13 @@ def write_ltc_operations(out_dir: Path, state_dict, timespan: float):
         "            float rec_den = sensory_den[j];",
         "            for (int i = 0; i < HIDDEN_SIZE; ++i) {",
         "                int idx = i * HIDDEN_SIZE + j;",
-        f"                float act = softplusf_local({key_name('lstm_actor.rnn_cell.w')}[idx]) * sigmoidf_local((next_state[i] - {key_name('lstm_actor.rnn_cell.mu')}[idx]) * {key_name('lstm_actor.rnn_cell.sigma')}[idx]);",
+        f"                float act = {key_name('lstm_actor.rnn_cell.w_softplus')}[idx] * sigmoidf_local((next_state[i] - {key_name('lstm_actor.rnn_cell.mu')}[idx]) * {key_name('lstm_actor.rnn_cell.sigma')}[idx]);",
         f"                act *= {key_name('lstm_actor.rnn_cell.sparsity_mask')}[idx];",
         f"                rec_num += act * {key_name('lstm_actor.rnn_cell.erev')}[idx];",
         "                rec_den += act;",
         "            }",
-        f"            float gleak = softplusf_local({key_name('lstm_actor.rnn_cell.gleak')}[j]);",
-        f"            float cm_t = softplusf_local({key_name('lstm_actor.rnn_cell.cm')}[j]) / (RECURRENT_TIMESPAN / (float)LTC_UNFOLDS);",
+        f"            float gleak = {key_name('lstm_actor.rnn_cell.gleak_softplus')}[j];",
+        f"            float cm_t = {key_name('lstm_actor.rnn_cell.cm_softplus')}[j] / (RECURRENT_TIMESPAN / (float)LTC_UNFOLDS);",
         f"            float numerator = cm_t * next_state[j] + gleak * {key_name('lstm_actor.rnn_cell.vleak')}[j] + rec_num;",
         "            float denominator = cm_t + gleak + rec_den;",
         "            updated[j] = numerator / (denominator + LTC_EPS);",
@@ -697,6 +734,7 @@ def export_model(model_dir: Path) -> Path:
     data, params, _ = load_checkpoint(checkpoint)
     state_dict = params["policy"]
     kind = model_kind(state_dict)
+    inference_state = inference_state_dict(state_dict, kind)
     obs_size = int(data["observation_space"].shape[0])
     action_size = int(data["action_space"].shape[0])
     timespan = float((data.get("policy_kwargs") or {}).get("cfc_timespan", 1.0))
@@ -704,8 +742,8 @@ def export_model(model_dir: Path) -> Path:
     out_dir = OUTPUT_ROOT / model_dir.name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    write_parameters_h(out_dir, checkpoint, kind, obs_size, action_size, state_dict)
-    write_parameters_c(out_dir, state_dict)
+    write_parameters_h(out_dir, checkpoint, kind, obs_size, action_size, inference_state)
+    write_parameters_c(out_dir, inference_state)
     write_operations_h(out_dir)
     if kind == "mlp":
         write_mlp_operations(out_dir, state_dict)
@@ -744,7 +782,7 @@ def write_root_readme(exported: list[tuple[Path, Path]]):
         "void nn_control(const float *obs, float *action);",
         "```",
         "",
-        "The generated code exports all tensors from `policy.pth`, but `nn_control` uses only the deterministic actor path.",
+        "The generated code exports only the tensors used by deterministic actor inference.",
         "",
         "Each folder also has:",
         "",

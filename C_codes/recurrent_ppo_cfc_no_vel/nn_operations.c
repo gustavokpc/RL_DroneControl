@@ -9,10 +9,6 @@ static float sigmoidf_local(float x) {
     return z / (1.0f + z);
 }
 
-static float softplusf_local(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
-}
-
 static float lecun_tanhf(float x) {
     return 1.7159f * tanhf(0.666f * x);
 }
@@ -24,9 +20,9 @@ static void clip_action(float *action) {
     }
 }
 
-static void matvec(const float *x, float *y, const float *w, const float *b, int in_dim, int out_dim) {
+static void matvec(const float * restrict x, float * restrict y, const float * restrict w, const float * restrict b, int in_dim, int out_dim) {
     for (int o = 0; o < out_dim; ++o) {
-        float acc = b ? b[o] : 0.0f;
+        float acc = b[o];
         for (int i = 0; i < in_dim; ++i) {
             acc += w[o * in_dim + i] * x[i];
         }

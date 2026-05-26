@@ -27,7 +27,7 @@ gcc -std=c99 -Wall -Wextra test_controller.c nn_operations.c nn_parameters.c -lm
 Compare C against Python:
 
 ```sh
-/home/gustavokpc/Documents/ESTAG/RL_Gustavo/.venv/bin/python compare_python_c.py
+/home/gustavokpc/Documents/ESTAG/RL_DroneControl/.venv/bin/python compare_python_c.py
 ```
 
 Policy kwargs:
